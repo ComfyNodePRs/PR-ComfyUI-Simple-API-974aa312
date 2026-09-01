@@ -1,0 +1,22 @@
+[project]
+name = "comfyui-simple-api"
+version = "0.1.0"
+description = "A ComfyUI plugin providing a small LAN upload API."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "aiohttp>=3.11.8",
+    "pytest",
+    "pytest-aiohttp",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["."]
+testpaths = ["tests"]
