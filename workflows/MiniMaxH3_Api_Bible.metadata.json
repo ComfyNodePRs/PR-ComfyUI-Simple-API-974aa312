@@ -1,0 +1,46 @@
+{
+  "description": "Generates a MiniMax Hailuo 3 reference-to-video clip with synchronized audio.",
+  "parameters": {
+    "Duration": "Video duration in seconds.",
+    "ImageRef1": {
+      "description": "Optional first reference image filename from ComfyUI's input directory.",
+      "optional": true
+    },
+    "LowDef": "Whether to generate at the lower-resolution setting.",
+    "Output/Path": "Output filename prefix/path relative to ComfyUI's output directory.",
+    "ImageRef2": {
+      "description": "Optional second reference image filename from ComfyUI's input directory.",
+      "optional": true
+    },
+    "ImageRef3": {
+      "description": "Optional third reference image filename from ComfyUI's input directory.",
+      "optional": true
+    },
+    "ImageRef4": {
+      "description": "Optional fourth reference image filename from ComfyUI's input directory.",
+      "optional": true
+    },
+    "ImageRef5": {
+      "description": "Optional fifth reference image filename from ComfyUI's input directory.",
+      "optional": true
+    },
+    "ImageRef6": {
+      "description": "Optional sixth reference image filename from ComfyUI's input directory.",
+      "optional": true
+    },
+    "ImageRef7": {
+      "description": "Optional seventh reference image filename from ComfyUI's input directory.",
+      "optional": true
+    },
+    "ImageRef8": {
+      "description": "Optional eighth reference image filename from ComfyUI's input directory.",
+      "optional": true
+    },
+    "Prompt": "Text prompt describing the video and audio to generate.",
+    "Seed": {
+      "description": "Optional seed; a random seed is generated when omitted.",
+      "optional": true,
+      "random": true
+    }
+  }
+}

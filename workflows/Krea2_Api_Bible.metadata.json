@@ -1,0 +1,12 @@
+{
+  "description": "Generates images with Krea 2 Turbo from a text prompt.",
+  "parameters": {
+    "Prompt": "Text prompt used to generate the image.",
+    "FilePath": "Output filename prefix/path relative to ComfyUI's output directory.",
+    "Seed": {
+      "description": "Optional seed; a random seed is generated when omitted.",
+      "optional": true,
+      "random": true
+    }
+  }
+}

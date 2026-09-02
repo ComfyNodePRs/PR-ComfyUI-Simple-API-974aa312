@@ -12,6 +12,9 @@ from api import (
     INPUT_UPLOAD_PATH,
     OUTPUT_DOWNLOAD_PATH,
     OUTPUT_PATH,
+    WORKFLOW_JOB_EVENTS_PATH,
+    WORKFLOW_LIST_PATH,
+    WORKFLOW_RUN_PATH,
     complete_extension,
     register_routes,
 )
@@ -73,6 +76,9 @@ def test_plugin_entrypoint_registers_route_and_exports_empty_mapping(monkeypatch
         ("POST", INPUT_UPLOAD_PATH),
         ("GET", OUTPUT_PATH),
         ("GET", OUTPUT_DOWNLOAD_PATH),
+        ("GET", WORKFLOW_LIST_PATH),
+        ("GET", WORKFLOW_JOB_EVENTS_PATH),
+        ("POST", WORKFLOW_RUN_PATH),
     ]
 
 
@@ -126,6 +132,112 @@ async def test_upload_preserves_bytes_and_complete_extension(
     assert (tmp_path / filename).read_bytes() == contents
 
 
+async def test_upload_uses_input_relative_query_path(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    client = await aiohttp_client(create_app(tmp_path))
+    contents = b"nested contents"
+    form = FormData()
+    form.add_field("file", contents, filename="original.jpg")
+
+    response = await client.post(
+        INPUT_UPLOAD_PATH,
+        params={"path": r"references\session\photo.png"},
+        data=form,
+    )
+
+    assert response.status == 201
+    assert await response.json() == {
+        "filename": "references/session/photo.png"
+    }
+    assert (tmp_path / "references" / "session" / "photo.png").read_bytes() == (
+        contents
+    )
+
+
+async def test_upload_overwrites_existing_destination(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    destination = tmp_path / "references" / "photo.png"
+    destination.parent.mkdir()
+    destination.write_bytes(b"old contents")
+    client = await aiohttp_client(create_app(tmp_path))
+    form = FormData()
+    form.add_field("file", b"new contents", filename="original.jpg")
+
+    response = await client.post(
+        INPUT_UPLOAD_PATH, params={"path": "references/photo.png"}, data=form
+    )
+
+    assert response.status == 201
+    assert destination.read_bytes() == b"new contents"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        ".",
+        "folder/",
+        "../outside.png",
+        "folder/../../outside.png",
+        "/outside.png",
+        r"C:\outside.png",
+    ],
+)
+async def test_upload_rejects_invalid_input_path(
+    aiohttp_client, tmp_path: Path, path: str
+) -> None:
+    client = await aiohttp_client(create_app(tmp_path))
+    form = FormData()
+    form.add_field("file", b"contents", filename="original.png")
+
+    response = await client.post(INPUT_UPLOAD_PATH, params={"path": path}, data=form)
+
+    assert response.status == 400
+    assert await response.json() == {"error": "Invalid input path"}
+    assert list(tmp_path.glob(".simple-api-upload-*")) == []
+
+
+async def test_upload_rejects_directory_destination(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    (tmp_path / "folder").mkdir()
+    client = await aiohttp_client(create_app(tmp_path))
+    form = FormData()
+    form.add_field("file", b"contents", filename="original.png")
+
+    response = await client.post(
+        INPUT_UPLOAD_PATH, params={"path": "folder"}, data=form
+    )
+
+    assert response.status == 400
+    assert await response.json() == {"error": "Invalid input path"}
+    assert list(tmp_path.glob(".simple-api-upload-*")) == []
+
+
+async def test_upload_rejects_symlink_escape(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    input_directory = tmp_path / "input"
+    outside_directory = tmp_path / "outside"
+    input_directory.mkdir()
+    outside_directory.mkdir()
+    (input_directory / "escape").symlink_to(outside_directory)
+    client = await aiohttp_client(create_app(input_directory))
+    form = FormData()
+    form.add_field("file", b"secret", filename="original.png")
+
+    response = await client.post(
+        INPUT_UPLOAD_PATH, params={"path": "escape/photo.png"}, data=form
+    )
+
+    assert response.status == 400
+    assert await response.json() == {"error": "Invalid input path"}
+    assert not (outside_directory / "photo.png").exists()
+    assert list(input_directory.glob(".simple-api-upload-*")) == []
+
+
 async def test_upload_streams_large_arbitrary_file(aiohttp_client, tmp_path: Path) -> None:
     client = await aiohttp_client(create_app(tmp_path))
     contents = b"x" * (CHUNK_SIZE + 17)
@@ -161,6 +273,7 @@ async def test_upload_honors_comfyui_size_limit(aiohttp_client, tmp_path: Path) 
     response = await client.post(INPUT_UPLOAD_PATH, data=form)
 
     assert response.status == 413
+    assert list(tmp_path.glob(".simple-api-upload-*")) == []
 
 
 async def test_upload_rejects_non_multipart_request(aiohttp_client, tmp_path: Path) -> None:

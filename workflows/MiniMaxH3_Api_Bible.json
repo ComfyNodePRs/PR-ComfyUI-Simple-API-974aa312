@@ -1,0 +1,548 @@
+{
+  "215": {
+    "inputs": {
+      "model": [
+        "218:198",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3MemoryEfficientSageAttentionPatch",
+    "_meta": {
+      "title": "MiniMax H3 Mem Eff Sage Attention Patch"
+    }
+  },
+  "217": {
+    "inputs": {
+      "lora_name": "MiniMaxH3_CombatBase.safetensors",
+      "strength_model": 1,
+      "model": [
+        "215",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "Load LoRA"
+    }
+  },
+  "220": {
+    "inputs": {
+      "expression": "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17",
+      "values.a": [
+        "222",
+        0
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "Math Expression"
+    }
+  },
+  "222": {
+    "inputs": {
+      "value": 5
+    },
+    "class_type": "PrimitiveFloat",
+    "_meta": {
+      "title": "[API]Duration"
+    }
+  },
+  "223": {
+    "inputs": {
+      "filename_prefix": [
+        "370",
+        0
+      ],
+      "format": "mp4",
+      "codec": "h264",
+      "codec.encoding": "auto",
+      "video": [
+        "396",
+        0
+      ]
+    },
+    "class_type": "SaveVideo",
+    "_meta": {
+      "title": "Save Video"
+    }
+  },
+  "227": {
+    "inputs": {
+      "image": "0001_bis.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "[API]ImageRef1"
+    }
+  },
+  "228": {
+    "inputs": {
+      "aspect_ratio": "9:16 (Portrait Widescreen)",
+      "megapixels": [
+        "362",
+        0
+      ],
+      "multiple": 8
+    },
+    "class_type": "ResolutionSelector",
+    "_meta": {
+      "title": "Resolution"
+    }
+  },
+  "229": {
+    "inputs": {
+      "prompt": [
+        "395",
+        0
+      ],
+      "width": [
+        "231",
+        1
+      ],
+      "height": [
+        "232",
+        1
+      ],
+      "length": [
+        "220",
+        1
+      ],
+      "ref_image_size": "match",
+      "clip": [
+        "218:192",
+        0
+      ],
+      "vae": [
+        "218:193",
+        0
+      ],
+      "audio_vae": [
+        "218:194",
+        0
+      ],
+      "ref_images.ref_image_0": [
+        "227",
+        0
+      ],
+      "ref_images.ref_image_1": [
+        "387",
+        0
+      ],
+      "ref_images.ref_image_2": [
+        "393",
+        0
+      ],
+      "ref_images.ref_image_3": [
+        "394",
+        0
+      ],
+      "ref_images.ref_image_4": [
+        "405",
+        0
+      ],
+      "ref_images.ref_image_5": [
+        "406",
+        0
+      ],
+      "ref_images.ref_image_6": [
+        "407",
+        0
+      ],
+      "ref_images.ref_image_7": [
+        "408",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3ReferenceToVideo",
+    "_meta": {
+      "title": "MiniMax H3 Reference to Video"
+    }
+  },
+  "231": {
+    "inputs": {
+      "expression": "floor(a/32)*32",
+      "values.a": [
+        "228",
+        0
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "Math Expression"
+    }
+  },
+  "232": {
+    "inputs": {
+      "expression": "floor(a/32)*32",
+      "values.a": [
+        "228",
+        1
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "Math Expression"
+    }
+  },
+  "361": {
+    "inputs": {
+      "value": true
+    },
+    "class_type": "PrimitiveBoolean",
+    "_meta": {
+      "title": "[API]LowDef"
+    }
+  },
+  "362": {
+    "inputs": {
+      "switch": [
+        "361",
+        0
+      ],
+      "on_false": [
+        "382",
+        0
+      ],
+      "on_true": [
+        "383",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "If/Else Switch"
+    }
+  },
+  "363": {
+    "inputs": {
+      "switch": [
+        "361",
+        0
+      ],
+      "on_false": [
+        "367",
+        0
+      ],
+      "on_true": [
+        "366",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "If/Else Switch"
+    }
+  },
+  "366": {
+    "inputs": {
+      "value": "Low"
+    },
+    "class_type": "PrimitiveString",
+    "_meta": {
+      "title": "Text"
+    }
+  },
+  "367": {
+    "inputs": {
+      "value": "High"
+    },
+    "class_type": "PrimitiveString",
+    "_meta": {
+      "title": "Text"
+    }
+  },
+  "368": {
+    "inputs": {
+      "value": "Path"
+    },
+    "class_type": "PrimitiveString",
+    "_meta": {
+      "title": "[API]Output/Path"
+    }
+  },
+  "370": {
+    "inputs": {
+      "string_a": [
+        "368",
+        0
+      ],
+      "string_b": [
+        "363",
+        0
+      ],
+      "delimiter": "/"
+    },
+    "class_type": "StringConcatenate",
+    "_meta": {
+      "title": "Concatenate Text"
+    }
+  },
+  "382": {
+    "inputs": {
+      "value": 1
+    },
+    "class_type": "PrimitiveFloat",
+    "_meta": {
+      "title": "Float"
+    }
+  },
+  "383": {
+    "inputs": {
+      "value": 0.2
+    },
+    "class_type": "PrimitiveFloat",
+    "_meta": {
+      "title": "Float"
+    }
+  },
+  "387": {
+    "inputs": {
+      "image": "0001_bis_realisticphoto_00001_.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "[API]ImageRef2"
+    }
+  },
+  "393": {
+    "inputs": {
+      "image": "0002_JesusWalkingCountry_realisticphoto_00001_.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "[API]ImageRef3"
+    }
+  },
+  "394": {
+    "inputs": {
+      "image": "0002_bis_realisticphoto_00001_.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "[API]ImageRef4"
+    }
+  },
+  "395": {
+    "inputs": {
+      "value": "Prompt"
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "[API]Prompt"
+    }
+  },
+  "396": {
+    "inputs": {
+      "fps": 24,
+      "bit_depth": 8,
+      "images": [
+        "397",
+        0
+      ],
+      "audio": [
+        "398",
+        0
+      ]
+    },
+    "class_type": "CreateVideo",
+    "_meta": {
+      "title": "Create Video"
+    }
+  },
+  "397": {
+    "inputs": {
+      "samples": [
+        "399",
+        0
+      ],
+      "vae": [
+        "218:193",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE Decode"
+    }
+  },
+  "398": {
+    "inputs": {
+      "samples": [
+        "399",
+        0
+      ],
+      "vae": [
+        "218:194",
+        0
+      ]
+    },
+    "class_type": "VAEDecodeAudio",
+    "_meta": {
+      "title": "VAE Decode Audio"
+    }
+  },
+  "399": {
+    "inputs": {
+      "noise": [
+        "400",
+        0
+      ],
+      "guider": [
+        "401",
+        0
+      ],
+      "sampler": [
+        "402",
+        0
+      ],
+      "sigmas": [
+        "403",
+        0
+      ],
+      "latent_image": [
+        "229",
+        1
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "SamplerCustomAdvanced"
+    }
+  },
+  "400": {
+    "inputs": {
+      "noise_seed": [
+        "404",
+        0
+      ]
+    },
+    "class_type": "RandomNoise",
+    "_meta": {
+      "title": "RandomNoise"
+    }
+  },
+  "401": {
+    "inputs": {
+      "model": [
+        "217",
+        0
+      ],
+      "conditioning": [
+        "229",
+        0
+      ]
+    },
+    "class_type": "BasicGuider",
+    "_meta": {
+      "title": "Basic Guider"
+    }
+  },
+  "402": {
+    "inputs": {
+      "sampler_name": "res_multistep"
+    },
+    "class_type": "KSamplerSelect",
+    "_meta": {
+      "title": "KSamplerSelect"
+    }
+  },
+  "403": {
+    "inputs": {
+      "scheduler": "simple",
+      "steps": 20,
+      "denoise": 1,
+      "model": [
+        "217",
+        0
+      ]
+    },
+    "class_type": "BasicScheduler",
+    "_meta": {
+      "title": "BasicScheduler"
+    }
+  },
+  "218:198": {
+    "inputs": {
+      "unet_name": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "Load Diffusion Model"
+    }
+  },
+  "218:192": {
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "stable_diffusion",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "Load CLIP"
+    }
+  },
+  "218:193": {
+    "inputs": {
+      "vae_name": "minimax_h3_video_vae_fp16.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Load VAE"
+    }
+  },
+  "218:194": {
+    "inputs": {
+      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Load VAE"
+    }
+  },
+  "404": {
+    "inputs": {
+      "value": 970911147652275
+    },
+    "class_type": "PrimitiveInt",
+    "_meta": {
+      "title": "[API]Seed"
+    }
+  },
+  "405": {
+    "inputs": {
+      "image": "0001_bis.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "[API]ImageRef5"
+    }
+  },
+  "406": {
+    "inputs": {
+      "image": "0001_bis.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "[API]ImageRef6"
+    }
+  },
+  "407": {
+    "inputs": {
+      "image": "0001_bis.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "[API]ImageRef7"
+    }
+  },
+  "408": {
+    "inputs": {
+      "image": "0001_bis.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "[API]ImageRef8"
+    }
+  }
+}

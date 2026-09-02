@@ -3,7 +3,10 @@
 import folder_paths
 from server import PromptServer
 
-from .api import register_routes
+if __package__:
+    from .api import register_routes
+else:
+    from api import register_routes
 
 
 register_routes(
@@ -11,6 +14,7 @@ register_routes(
     folder_paths.get_input_directory,
     folder_paths.get_output_directory,
     folder_paths.is_within_directory,
+    PromptServer.instance,
 )
 
 NODE_CLASS_MAPPINGS = {}
