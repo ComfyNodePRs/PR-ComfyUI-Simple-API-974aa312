@@ -25,8 +25,14 @@ OUTPUT_PATH = "/simple-api/output"
 OUTPUT_DOWNLOAD_PATH = "/simple-api/output/download"
 WORKFLOW_LIST_PATH = "/simple-api/workflow/list"
 WORKFLOW_RUN_PATH = "/simple-api/workflow/run"
+WORKFLOW_QUEUE_PATH = "/simple-api/workflow/queue"
+WORKFLOW_QUEUE_JOB_PATH = "/simple-api/workflow/queue/{job_id}"
+WORKFLOW_QUEUE_RUN_PATH = "/simple-api/workflow/queue/run"
+WORKFLOW_QUEUE_PAUSE_PATH = "/simple-api/workflow/queue/pause"
+WORKFLOW_QUEUE_RESUME_PATH = "/simple-api/workflow/queue/resume"
 WORKFLOW_JOB_EVENTS_PATH = "/simple-api/workflow/jobs/{prompt_id}/events"
 SSE_HEARTBEAT_SECONDS = 15
+DISPATCH_RECONCILE_SECONDS = 0.1
 TERMINAL_STATE_RETENTION_SECONDS = 300
 SIMPLE_API_JOB_KEY = "simple_api"
 logger = logging.getLogger(__name__)
@@ -39,7 +45,12 @@ class WorkflowConfigurationError(Exception):
 class WorkflowJobState:
     """Latest SSE snapshots for one workflow job."""
 
-    def __init__(self, prompt_id: str, status: str = "queued") -> None:
+    def __init__(
+        self,
+        prompt_id: str,
+        status: str = "queued",
+        locally_queued: bool = False,
+    ) -> None:
         self.prompt_id = prompt_id
         self.status = status
         self.queue_position: int | None = None
@@ -47,6 +58,7 @@ class WorkflowJobState:
         self.status_revision = 0
         self.progress_revision = 0
         self.terminal_at: float | None = None
+        self.locally_queued = locally_queued
         self.condition = asyncio.Condition()
 
     def status_payload(self) -> dict[str, Any]:
@@ -76,14 +88,33 @@ class WorkflowEventBroker:
         for prompt_id in expired:
             del self.states[prompt_id]
 
-    def track(self, prompt_id: str) -> WorkflowJobState:
+    def track(
+        self, prompt_id: str, *, locally_queued: bool = False
+    ) -> WorkflowJobState:
         self._prune()
-        state = WorkflowJobState(prompt_id)
+        state = WorkflowJobState(prompt_id, locally_queued=locally_queued)
         self.states[prompt_id] = state
         return state
 
     def forget(self, prompt_id: str) -> None:
         self.states.pop(prompt_id, None)
+
+    async def set_local_queue_position(
+        self, prompt_id: str, queue_position: int
+    ) -> None:
+        state = self.states[prompt_id]
+        state.locally_queued = True
+        await self._set_status(state, "queued", queue_position)
+
+    def handoff(self, prompt_id: str) -> WorkflowJobState:
+        state = self.states[prompt_id]
+        state.locally_queued = False
+        return state
+
+    async def finish_local(self, prompt_id: str, status: str) -> None:
+        state = self.states[prompt_id]
+        state.locally_queued = False
+        await self._set_status(state, status)
 
     @staticmethod
     def _is_simple_api_item(item: Any) -> bool:
@@ -206,6 +237,8 @@ class WorkflowEventBroker:
         for prompt_id, state in list(self.states.items()):
             if state.status in self.TERMINAL_STATUSES:
                 continue
+            if state.locally_queued:
+                continue
             if prompt_id in running_ids:
                 await self._set_status(state, "running")
                 continue
@@ -323,6 +356,101 @@ def complete_extension(filename: str | None) -> str:
 
 def error_response(message: str, status: int) -> web.Response:
     return web.json_response({"error": message}, status=status)
+
+
+def attached_text_filename(filename: str | None) -> str:
+    """Return the basename used to identify an attached text file."""
+
+    if not filename:
+        return ""
+    return filename.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+async def read_workflow_request(
+    request: web.Request,
+) -> tuple[Any, dict[str, str], web.Response | None]:
+    """Read a JSON or multipart workflow request and its text attachments."""
+
+    if request.content_type != "multipart/form-data":
+        try:
+            return await request.json(), {}, None
+        except (ValueError, web.HTTPBadRequest):
+            return None, {}, error_response("Invalid JSON request", 400)
+        except web.HTTPRequestEntityTooLarge:
+            return None, {}, error_response("Request entity too large", 413)
+
+    if (
+        request.client_max_size
+        and request.content_length is not None
+        and request.content_length > request.client_max_size
+    ):
+        return None, {}, error_response("Request entity too large", 413)
+
+    request_data = None
+    request_received = False
+    file_received = False
+    attachments: dict[str, str] = {}
+    received_size = 0
+
+    try:
+        multipart = await request.multipart()
+        async for part in multipart:
+            contents = bytearray()
+            while chunk := await part.read_chunk(size=CHUNK_SIZE):
+                received_size += len(chunk)
+                if request.client_max_size and received_size > request.client_max_size:
+                    return None, {}, error_response("Request entity too large", 413)
+                contents.extend(chunk)
+
+            if part.name == "request":
+                if request_received:
+                    return None, {}, error_response(
+                        "Multipart request field 'request' must not be repeated", 400
+                    )
+                if part.filename is not None:
+                    return None, {}, error_response(
+                        "Multipart request field 'request' must not be a file", 400
+                    )
+                request_received = True
+                try:
+                    request_data = json.loads(contents.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    return None, {}, error_response("Invalid JSON request", 400)
+            elif part.name == "file" and part.filename is not None:
+                file_received = True
+                filename = attached_text_filename(part.filename)
+                if not filename:
+                    return None, {}, error_response(
+                        "Attached text filename is required", 400
+                    )
+                if Path(filename).suffix.lower() not in {".txt", ".md"}:
+                    return None, {}, error_response(
+                        f"Unsupported attached text file: {filename}", 400
+                    )
+                if filename in attachments:
+                    return None, {}, error_response(
+                        f"Duplicate attached text filename: {filename}", 400
+                    )
+                try:
+                    attachments[filename] = contents.decode("utf-8")
+                except UnicodeDecodeError:
+                    return None, {}, error_response(
+                        f"Attached text file is not valid UTF-8: {filename}", 400
+                    )
+    except web.HTTPRequestEntityTooLarge:
+        return None, {}, error_response("Request entity too large", 413)
+    except (AssertionError, ValueError, web.HTTPBadRequest):
+        return None, {}, error_response("Invalid multipart request", 400)
+
+    if not request_received:
+        return None, {}, error_response(
+            "Multipart request field 'request' is required", 400
+        )
+    if not file_received:
+        return None, {}, error_response(
+            "Multipart file field 'file' is required", 400
+        )
+    return request_data, attachments, None
 
 
 def load_workflow_catalog(workflow_directory: Path) -> list[dict[str, Any]]:
@@ -467,14 +595,15 @@ def load_workflow_catalog(workflow_directory: Path) -> list[dict[str, Any]]:
     return workflows
 
 
-async def queue_workflow(
+async def prepare_workflow(
     prompt: dict[str, Any],
     request: web.Request,
     prompt_server: Any,
     validate_prompt: Callable[..., Any] | None,
-    event_broker: WorkflowEventBroker,
-) -> web.Response:
-    """Validate and queue a prompt using the same core contract as ComfyUI."""
+    *,
+    defer_validation: bool = False,
+) -> tuple[dict[str, Any] | None, web.Response | None]:
+    """Prepare a prompt and optionally validate it for ComfyUI's queue."""
 
     sensitive_keys: tuple[str, ...] = ()
     if validate_prompt is None:
@@ -486,7 +615,7 @@ async def queue_workflow(
     json_data = prompt_server.trigger_on_prompt({"prompt": prompt})
     prompt = json_data.get("prompt")
     if not isinstance(prompt, dict):
-        return web.json_response(
+        return None, web.json_response(
             {
                 "error": {
                     "type": "no_prompt",
@@ -509,11 +638,6 @@ async def queue_workflow(
 
     prompt_id = str(uuid4())
     prompt_server.node_replace_manager.apply_replacements(prompt)
-    valid = await validate_prompt(prompt_id, prompt, None)
-    if not valid[0]:
-        return web.json_response(
-            {"error": valid[1], "node_errors": valid[3]}, status=400
-        )
 
     extra_data = json_data.get("extra_data", {})
     if not isinstance(extra_data, dict):
@@ -533,26 +657,233 @@ async def queue_workflow(
             sensitive[key] = extra_data.pop(key)
     extra_data["create_time"] = int(time.time() * 1000)
 
-    event_broker.track(prompt_id)
-    try:
-        prompt_server.prompt_queue.put(
-            (number, prompt_id, prompt, extra_data, valid[2], sensitive)
-        )
-    except Exception:
-        event_broker.forget(prompt_id)
-        raise
+    prepared = {
+        "prompt_id": prompt_id,
+        "number": number,
+        "prompt": prompt,
+        "extra_data": extra_data,
+        "sensitive": sensitive,
+    }
+    if defer_validation:
+        return prepared, None
 
-    return web.json_response(
-        {
-            "prompt_id": prompt_id,
-            "number": number,
-            "node_errors": valid[3],
-            "urls": {
-                "status": f"/api/jobs/{prompt_id}",
-                "events": WORKFLOW_JOB_EVENTS_PATH.format(prompt_id=prompt_id),
-            },
-        }
+    valid = await validate_prompt(prompt_id, prompt, None)
+    if not valid[0]:
+        return None, web.json_response(
+            {"error": valid[1], "node_errors": valid[3]}, status=400
+        )
+
+    prepared["node_errors"] = valid[3]
+    prepared["item"] = (
+        number,
+        prompt_id,
+        prompt,
+        extra_data,
+        valid[2],
+        sensitive,
     )
+    return prepared, None
+
+
+def workflow_urls(prompt_id: str) -> dict[str, str]:
+    return {
+        "status": f"/api/jobs/{prompt_id}",
+        "events": WORKFLOW_JOB_EVENTS_PATH.format(prompt_id=prompt_id),
+    }
+
+
+class WorkflowQueueManager:
+    """Hold prepared workflows and dispatch them to ComfyUI sequentially."""
+
+    def __init__(
+        self,
+        prompt_server: Any,
+        event_broker: WorkflowEventBroker,
+        validate_prompt: Callable[..., Any] | None,
+    ) -> None:
+        self.prompt_server = prompt_server
+        self.event_broker = event_broker
+        self.validate_prompt = validate_prompt
+        self.dispatcher_status = "stopped"
+        self.records: dict[str, dict[str, Any]] = {}
+        self.dispatch_task: asyncio.Task[None] | None = None
+
+    def _queued_records(self) -> list[dict[str, Any]]:
+        return [
+            record
+            for record in self.records.values()
+            if record["status"] == "queued"
+        ]
+
+    async def _refresh_positions(self) -> None:
+        for position, record in enumerate(self._queued_records(), start=1):
+            await self.event_broker.set_local_queue_position(
+                record["job_id"], position
+            )
+
+    def _ensure_dispatch(self) -> None:
+        if (
+            self.dispatcher_status == "running"
+            and self._queued_records()
+            and (self.dispatch_task is None or self.dispatch_task.done())
+        ):
+            self.dispatch_task = asyncio.create_task(self._drain())
+
+    async def add(
+        self, workflow_name: str, prepared: dict[str, Any]
+    ) -> dict[str, Any]:
+        job_id = prepared["prompt_id"]
+        record = {
+            "job_id": job_id,
+            "workflow": workflow_name,
+            "status": "queued",
+            "prepared": prepared,
+        }
+        self.records[job_id] = record
+        self.event_broker.track(job_id, locally_queued=True)
+        await self._refresh_positions()
+        self._ensure_dispatch()
+        return record
+
+    def start(self) -> None:
+        self.dispatcher_status = "running"
+        self._ensure_dispatch()
+
+    def pause(self) -> None:
+        self.dispatcher_status = "paused"
+
+    async def delete(self, job_id: str) -> str:
+        record = self.records.get(job_id)
+        if record is None:
+            return "not_found"
+        if record["status"] != "queued":
+            return "not_removable"
+
+        del self.records[job_id]
+        await self.event_broker.finish_local(job_id, "canceled")
+        await self._refresh_positions()
+        return "deleted"
+
+    async def clear(self) -> None:
+        self.dispatcher_status = "stopped"
+        queued_job_ids = [
+            record["job_id"]
+            for record in self.records.values()
+            if record["status"] == "queued"
+        ]
+        self.records.clear()
+        for job_id in queued_job_ids:
+            await self.event_broker.finish_local(job_id, "canceled")
+
+    def payload(self) -> dict[str, Any]:
+        positions = {
+            record["job_id"]: position
+            for position, record in enumerate(self._queued_records(), start=1)
+        }
+        jobs = []
+        for record in self.records.values():
+            job = {
+                "job_id": record["job_id"],
+                "workflow": record["workflow"],
+                "status": record["status"],
+                "queue_position": positions.get(record["job_id"]),
+                "urls": workflow_urls(record["job_id"]),
+            }
+            if record["status"] == "failed":
+                job["error"] = record["error"]
+                if "node_errors" in record:
+                    job["node_errors"] = record["node_errors"]
+            jobs.append(job)
+        return {"dispatcher_status": self.dispatcher_status, "jobs": jobs}
+
+    async def _wait_for_terminal(self, state: WorkflowJobState) -> None:
+        while state.status not in self.event_broker.TERMINAL_STATUSES:
+            await self.event_broker.reconcile()
+            if state.status in self.event_broker.TERMINAL_STATUSES:
+                return
+            async with state.condition:
+                try:
+                    await asyncio.wait_for(
+                        state.condition.wait_for(
+                            lambda: state.status
+                            in self.event_broker.TERMINAL_STATUSES
+                        ),
+                        timeout=DISPATCH_RECONCILE_SECONDS,
+                    )
+                except TimeoutError:
+                    pass
+
+    async def _drain(self) -> None:
+        restart = True
+        try:
+            while self.dispatcher_status == "running":
+                queued = self._queued_records()
+                if not queued:
+                    return
+
+                record = queued[0]
+                job_id = record["job_id"]
+                prepared = record["prepared"]
+                try:
+                    validate_prompt = self.validate_prompt
+                    if validate_prompt is None:
+                        import execution
+
+                        validate_prompt = execution.validate_prompt
+                        self.validate_prompt = validate_prompt
+                    valid = await validate_prompt(
+                        job_id, prepared["prompt"], None
+                    )
+                except Exception:
+                    logger.exception("Failed to validate queued workflow %s", job_id)
+                    if self.records.get(job_id) is not record:
+                        continue
+                    record["status"] = "failed"
+                    record["error"] = "Failed to submit workflow"
+                    await self.event_broker.finish_local(job_id, "failed")
+                    await self._refresh_positions()
+                    continue
+
+                if self.records.get(job_id) is not record:
+                    continue
+
+                if not valid[0]:
+                    record["status"] = "failed"
+                    record["error"] = valid[1]
+                    record["node_errors"] = valid[3]
+                    await self.event_broker.finish_local(job_id, "failed")
+                    await self._refresh_positions()
+                    continue
+
+                item = (
+                    prepared["number"],
+                    job_id,
+                    prepared["prompt"],
+                    prepared["extra_data"],
+                    valid[2],
+                    prepared["sensitive"],
+                )
+                state = self.event_broker.handoff(job_id)
+                try:
+                    self.prompt_server.prompt_queue.put(item)
+                except Exception:
+                    logger.exception("Failed to submit queued workflow %s", job_id)
+                    record["status"] = "failed"
+                    record["error"] = "Failed to submit workflow"
+                    await self.event_broker.finish_local(job_id, "failed")
+                    await self._refresh_positions()
+                    continue
+
+                record["status"] = "submitted"
+                await self._refresh_positions()
+                await self._wait_for_terminal(state)
+        except asyncio.CancelledError:
+            restart = False
+            raise
+        finally:
+            self.dispatch_task = None
+            if restart:
+                self._ensure_dispatch()
 
 
 def resolve_output_path(
@@ -604,6 +935,104 @@ def resolve_input_file_path(
     return target, normalized_path
 
 
+def build_workflow_prompt(
+    body: Any,
+    workflow_directory: Path,
+    text_attachments: dict[str, str] | None = None,
+) -> tuple[str | None, dict[str, Any] | None, web.Response | None]:
+    """Validate a workflow request and materialize its parameterized prompt."""
+
+    if not isinstance(body, dict):
+        return None, None, error_response("JSON request must be an object", 400)
+
+    workflow_name = body.get("workflow")
+    submitted_parameters = body.get("parameters")
+    if not isinstance(workflow_name, str) or not workflow_name:
+        return None, None, error_response("Workflow name is required", 400)
+    if not isinstance(submitted_parameters, dict):
+        return None, None, error_response(
+            "Workflow parameters must be an object", 400
+        )
+
+    try:
+        catalog = load_workflow_catalog(workflow_directory)
+    except WorkflowConfigurationError:
+        logger.exception("Failed to load workflows from %s", workflow_directory)
+        return None, None, error_response("Failed to load workflows", 500)
+
+    workflow = next(
+        (item for item in catalog if item["name"] == workflow_name), None
+    )
+    if workflow is None:
+        return None, None, error_response("Workflow not found", 404)
+
+    expected_names = {item["name"] for item in workflow["parameters"]}
+    required_names = {
+        item["name"] for item in workflow["parameters"] if item["required"]
+    }
+    submitted_names = set(submitted_parameters)
+    missing_names = required_names - submitted_names
+    unknown_names = submitted_names - expected_names
+    if missing_names or unknown_names:
+        return None, None, web.json_response(
+            {
+                "error": "Workflow parameters do not match",
+                "missing_parameters": sorted(missing_names),
+                "unknown_parameters": sorted(unknown_names),
+            },
+            status=400,
+        )
+
+    prompt = copy.deepcopy(workflow["prompt"])
+    omitted_node_ids = {
+        parameter["node_id"]
+        for parameter in workflow["parameters"]
+        if not parameter["required"]
+        and parameter["name"] not in submitted_parameters
+        and not parameter["random"]
+        and "default" not in parameter
+    }
+    for parameter in workflow["parameters"]:
+        if parameter["name"] in submitted_parameters:
+            value = submitted_parameters[parameter["name"]]
+            if isinstance(value, dict) and set(value) == {"$text_file"}:
+                filename = value["$text_file"]
+                if not isinstance(filename, str) or not filename:
+                    return None, None, error_response(
+                        "Text file reference must contain a filename", 400
+                    )
+                attachment = (text_attachments or {}).get(filename)
+                if attachment is None:
+                    return None, None, error_response(
+                        f"Attached text file not found: {filename}", 400
+                    )
+                value = attachment
+        elif parameter["random"]:
+                value = secrets.randbits(63)
+        elif "default" in parameter:
+            value = copy.deepcopy(parameter["default"])
+        else:
+            continue
+        prompt[parameter["node_id"]]["inputs"][parameter["input_name"]] = value
+
+    for node_id in omitted_node_ids:
+        del prompt[node_id]
+
+    for node in prompt.values():
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        for input_name, input_value in list(inputs.items()):
+            if (
+                isinstance(input_value, list)
+                and len(input_value) == 2
+                and input_value[0] in omitted_node_ids
+            ):
+                del inputs[input_name]
+
+    return workflow_name, prompt, None
+
+
 def register_routes(
     routes: web.RouteTableDef,
     get_input_directory: Callable[[], str],
@@ -617,6 +1046,36 @@ def register_routes(
 
     workflow_directory = workflow_directory or Path(__file__).parent / "workflows"
     event_broker = install_event_broker(prompt_server) if prompt_server else None
+    workflow_queue = (
+        WorkflowQueueManager(prompt_server, event_broker, validate_prompt)
+        if prompt_server and event_broker
+        else None
+    )
+
+    async def prepare_request(
+        request: web.Request, *, defer_validation: bool = False
+    ) -> tuple[str | None, dict[str, Any] | None, web.Response | None]:
+        body, text_attachments, response = await read_workflow_request(request)
+        if response is not None:
+            return None, None, response
+
+        workflow_name, prompt, response = build_workflow_prompt(
+            body, workflow_directory, text_attachments
+        )
+        if response is not None:
+            return None, None, response
+        if prompt_server is None:
+            logger.error("Prompt server is unavailable")
+            return None, None, error_response("Failed to queue workflow", 500)
+
+        prepared, response = await prepare_workflow(
+            prompt,
+            request,
+            prompt_server,
+            validate_prompt,
+            defer_validation=defer_validation,
+        )
+        return workflow_name, prepared, response
 
     @routes.post(INPUT_UPLOAD_PATH)
     async def upload(request: web.Request) -> web.Response:
@@ -869,100 +1328,104 @@ def register_routes(
 
         return response
 
-    @routes.post(WORKFLOW_RUN_PATH)
-    async def run_workflow(request: web.Request) -> web.Response:
+    @routes.post(WORKFLOW_QUEUE_PATH)
+    async def enqueue_workflow(request: web.Request) -> web.Response:
         try:
-            body = await request.json()
-        except (ValueError, web.HTTPBadRequest):
-            return error_response("Invalid JSON request", 400)
-
-        if not isinstance(body, dict):
-            return error_response("JSON request must be an object", 400)
-
-        workflow_name = body.get("workflow")
-        submitted_parameters = body.get("parameters")
-        if not isinstance(workflow_name, str) or not workflow_name:
-            return error_response("Workflow name is required", 400)
-        if not isinstance(submitted_parameters, dict):
-            return error_response("Workflow parameters must be an object", 400)
-
-        try:
-            catalog = load_workflow_catalog(workflow_directory)
-        except WorkflowConfigurationError:
-            logger.exception("Failed to load workflows from %s", workflow_directory)
-            return error_response("Failed to load workflows", 500)
-
-        workflow = next(
-            (item for item in catalog if item["name"] == workflow_name), None
-        )
-        if workflow is None:
-            return error_response("Workflow not found", 404)
-
-        expected_names = {item["name"] for item in workflow["parameters"]}
-        required_names = {
-            item["name"]
-            for item in workflow["parameters"]
-            if item["required"]
-        }
-        submitted_names = set(submitted_parameters)
-        missing_names = required_names - submitted_names
-        unknown_names = submitted_names - expected_names
-        if missing_names or unknown_names:
-            return web.json_response(
-                {
-                    "error": "Workflow parameters do not match",
-                    "missing_parameters": sorted(missing_names),
-                    "unknown_parameters": sorted(unknown_names),
-                },
-                status=400,
+            workflow_name, prepared, response = await prepare_request(
+                request, defer_validation=True
             )
-
-        prompt = copy.deepcopy(workflow["prompt"])
-        omitted_node_ids = {
-            parameter["node_id"]
-            for parameter in workflow["parameters"]
-            if not parameter["required"]
-            and parameter["name"] not in submitted_parameters
-            and not parameter["random"]
-            and "default" not in parameter
-        }
-        for parameter in workflow["parameters"]:
-            if parameter["name"] in submitted_parameters:
-                value = submitted_parameters[parameter["name"]]
-            elif parameter["random"]:
-                value = secrets.randbits(64)
-            elif "default" in parameter:
-                value = copy.deepcopy(parameter["default"])
-            else:
-                continue
-            prompt[parameter["node_id"]]["inputs"][parameter["input_name"]] = value
-
-        for node_id in omitted_node_ids:
-            del prompt[node_id]
-
-        for node in prompt.values():
-            inputs = node.get("inputs")
-            if not isinstance(inputs, dict):
-                continue
-            for input_name, input_value in list(inputs.items()):
-                if (
-                    isinstance(input_value, list)
-                    and len(input_value) == 2
-                    and input_value[0] in omitted_node_ids
-                ):
-                    del inputs[input_name]
-
-        if prompt_server is None:
-            logger.error("Prompt server is unavailable")
+            if response is not None:
+                return response
+            record = await workflow_queue.add(workflow_name, prepared)
+        except Exception:
+            logger.exception("Failed to prepare queued workflow")
             return error_response("Failed to queue workflow", 500)
 
+        return web.json_response(
+            {
+                "job_id": record["job_id"],
+                "workflow": record["workflow"],
+                "status": record["status"],
+                "urls": workflow_urls(record["job_id"]),
+            },
+            status=201,
+        )
+
+    @routes.get(WORKFLOW_QUEUE_PATH)
+    async def get_workflow_queue(request: web.Request) -> web.Response:
+        if workflow_queue is None:
+            return error_response("Workflow queue is unavailable", 500)
+        return web.json_response(workflow_queue.payload())
+
+    @routes.delete(WORKFLOW_QUEUE_PATH)
+    async def clear_workflow_queue(request: web.Request) -> web.Response:
+        if workflow_queue is None:
+            return error_response("Workflow queue is unavailable", 500)
+        await workflow_queue.clear()
+        return web.Response(status=204)
+
+    @routes.delete(WORKFLOW_QUEUE_JOB_PATH)
+    async def delete_queued_workflow(request: web.Request) -> web.Response:
+        if workflow_queue is None:
+            return error_response("Workflow queue is unavailable", 500)
+
+        result = await workflow_queue.delete(request.match_info["job_id"])
+        if result == "not_found":
+            return error_response("Queued workflow not found", 404)
+        if result == "not_removable":
+            return error_response("Workflow is no longer removable", 409)
+        return web.Response(status=204)
+
+    @routes.post(WORKFLOW_QUEUE_RUN_PATH)
+    async def run_workflow_queue(request: web.Request) -> web.Response:
+        if workflow_queue is None:
+            return error_response("Workflow queue is unavailable", 500)
+        workflow_queue.start()
+        return web.json_response(
+            {"dispatcher_status": workflow_queue.dispatcher_status}
+        )
+
+    @routes.post(WORKFLOW_QUEUE_PAUSE_PATH)
+    async def pause_workflow_queue(request: web.Request) -> web.Response:
+        if workflow_queue is None:
+            return error_response("Workflow queue is unavailable", 500)
+        workflow_queue.pause()
+        return web.json_response(
+            {"dispatcher_status": workflow_queue.dispatcher_status}
+        )
+
+    @routes.post(WORKFLOW_QUEUE_RESUME_PATH)
+    async def resume_workflow_queue(request: web.Request) -> web.Response:
+        if workflow_queue is None:
+            return error_response("Workflow queue is unavailable", 500)
+        workflow_queue.start()
+        return web.json_response(
+            {"dispatcher_status": workflow_queue.dispatcher_status}
+        )
+
+    @routes.post(WORKFLOW_RUN_PATH)
+    async def run_workflow(request: web.Request) -> web.Response:
+        workflow_name = None
         try:
-            return await queue_workflow(
-                prompt,
-                request,
-                prompt_server,
-                validate_prompt,
-                event_broker,
+            workflow_name, prepared, response = await prepare_request(request)
+            if response is not None:
+                return response
+
+            prompt_id = prepared["prompt_id"]
+            event_broker.track(prompt_id)
+            try:
+                prompt_server.prompt_queue.put(prepared["item"])
+            except Exception:
+                event_broker.forget(prompt_id)
+                raise
+
+            return web.json_response(
+                {
+                    "prompt_id": prompt_id,
+                    "number": prepared["number"],
+                    "node_errors": prepared["node_errors"],
+                    "urls": workflow_urls(prompt_id),
+                }
             )
         except Exception:
             logger.exception("Failed to queue workflow %s", workflow_name)

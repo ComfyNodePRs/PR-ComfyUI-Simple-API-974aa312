@@ -1,8 +1,9 @@
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from aiohttp import web
+from aiohttp import FormData, web
 import pytest
 
 import api
@@ -10,6 +11,11 @@ from api import (
     SIMPLE_API_JOB_KEY,
     WORKFLOW_JOB_EVENTS_PATH,
     WORKFLOW_LIST_PATH,
+    WORKFLOW_QUEUE_JOB_PATH,
+    WORKFLOW_QUEUE_PATH,
+    WORKFLOW_QUEUE_PAUSE_PATH,
+    WORKFLOW_QUEUE_RESUME_PATH,
+    WORKFLOW_QUEUE_RUN_PATH,
     WORKFLOW_RUN_PATH,
     load_workflow_catalog,
     register_routes,
@@ -93,7 +99,13 @@ def write_workflow(
     return path
 
 
-def create_app(workflow_directory: Path, server=None, validator=None) -> web.Application:
+def create_app(
+    workflow_directory: Path,
+    server=None,
+    validator=None,
+    *,
+    client_max_size: int = 1024**2,
+) -> web.Application:
     routes = web.RouteTableDef()
     register_routes(
         routes,
@@ -104,9 +116,17 @@ def create_app(workflow_directory: Path, server=None, validator=None) -> web.App
         workflow_directory,
         validator,
     )
-    application = web.Application()
+    application = web.Application(client_max_size=client_max_size)
     application.add_routes(routes)
     return application
+
+
+def workflow_form(body: dict, *files: tuple[str, bytes]) -> FormData:
+    form = FormData()
+    form.add_field("request", json.dumps(body), content_type="application/json")
+    for filename, contents in files:
+        form.add_field("file", contents, filename=filename)
+    return form
 
 
 async def queue_example(client) -> dict:
@@ -119,6 +139,26 @@ async def queue_example(client) -> dict:
     )
     assert response.status == 200
     return await response.json()
+
+
+async def enqueue_example(client, prompt: str = "hello") -> dict:
+    response = await client.post(
+        WORKFLOW_QUEUE_PATH,
+        json={
+            "workflow": "example",
+            "parameters": {"Prompt": prompt, "FilePath": "output"},
+        },
+    )
+    assert response.status == 201
+    return await response.json()
+
+
+async def wait_until(predicate) -> None:
+    for _ in range(100):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("Condition was not met")
 
 
 async def read_sse_record(response) -> tuple[str, dict | str]:
@@ -244,6 +284,391 @@ async def test_run_injects_parameters_and_queues_fresh_prompt(
     assert validated[0][2] is None
     assert server.node_replace_manager.prompts == [queued[2]]
     assert workflow_path.read_text(encoding="utf-8") == original_contents
+
+
+async def test_enqueue_prepares_workflow_without_submitting_to_comfyui(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    write_workflow(tmp_path)
+    server = FakePromptServer()
+    validated = []
+
+    async def validator(prompt_id, prompt, partial_execution_targets):
+        validated.append((prompt_id, prompt, partial_execution_targets))
+        return True, None, ["2"], {}
+
+    client = await aiohttp_client(create_app(tmp_path, server, validator))
+
+    receipt = await enqueue_example(client, "prepared prompt")
+
+    assert receipt == {
+        "job_id": receipt["job_id"],
+        "workflow": "example",
+        "status": "queued",
+        "urls": {
+            "status": f"/api/jobs/{receipt['job_id']}",
+            "events": WORKFLOW_JOB_EVENTS_PATH.format(
+                prompt_id=receipt["job_id"]
+            ),
+        },
+    }
+    assert server.prompt_queue.items == []
+    assert validated == []
+    assert server.number == 8
+
+    response = await client.get(WORKFLOW_QUEUE_PATH)
+    assert await response.json() == {
+        "dispatcher_status": "stopped",
+        "jobs": [
+            {
+                **receipt,
+                "queue_position": 1,
+            }
+        ],
+    }
+
+    events = await client.get(receipt["urls"]["events"])
+    assert await read_sse_record(events) == (
+        "status",
+        {
+            "prompt_id": receipt["job_id"],
+            "status": "queued",
+            "queue_position": 1,
+        },
+    )
+    events.close()
+
+
+async def test_dispatcher_validates_dependent_job_after_predecessor_finishes(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    write_workflow(tmp_path)
+    server = FakePromptServer()
+    asset_created = False
+    validated_prompts = []
+
+    async def validator(prompt_id, prompt, partial_execution_targets):
+        value = prompt["1"]["inputs"]["value"]
+        validated_prompts.append(value)
+        if value == "consumer" and not asset_created:
+            return False, {"type": "missing_asset"}, [], {"1": {"errors": []}}
+        return True, None, ["2"], {}
+
+    client = await aiohttp_client(create_app(tmp_path, server, validator))
+    producer = await enqueue_example(client, "producer")
+    consumer = await enqueue_example(client, "consumer")
+
+    assert validated_prompts == []
+    await client.post(WORKFLOW_QUEUE_RUN_PATH)
+    await wait_until(lambda: len(server.prompt_queue.items) == 1)
+    assert server.prompt_queue.items[0][1] == producer["job_id"]
+    assert validated_prompts == ["producer"]
+
+    asset_created = True
+    await server.send("execution_success", {"prompt_id": producer["job_id"]})
+    await wait_until(lambda: len(server.prompt_queue.items) == 2)
+    assert server.prompt_queue.items[1][1] == consumer["job_id"]
+    assert validated_prompts == ["producer", "consumer"]
+    await server.send("execution_success", {"prompt_id": consumer["job_id"]})
+
+
+async def test_dispatcher_records_validation_failure_and_continues(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    write_workflow(tmp_path)
+    server = FakePromptServer()
+    validation_error = {"type": "prompt_outputs_failed_validation"}
+    node_errors = {"1": {"errors": [{"type": "custom_validation_failed"}]}}
+
+    async def validator(prompt_id, prompt, partial_execution_targets):
+        if prompt["1"]["inputs"]["value"] == "invalid":
+            return False, validation_error, [], node_errors
+        return True, None, ["2"], {}
+
+    client = await aiohttp_client(create_app(tmp_path, server, validator))
+    failed = await enqueue_example(client, "invalid")
+    submitted = await enqueue_example(client, "valid")
+
+    await client.post(WORKFLOW_QUEUE_RUN_PATH)
+    await wait_until(lambda: len(server.prompt_queue.items) == 1)
+    assert server.prompt_queue.items[0][1] == submitted["job_id"]
+
+    response = await client.get(WORKFLOW_QUEUE_PATH)
+    jobs = (await response.json())["jobs"]
+    assert jobs[0]["job_id"] == failed["job_id"]
+    assert jobs[0]["status"] == "failed"
+    assert jobs[0]["error"] == validation_error
+    assert jobs[0]["node_errors"] == node_errors
+    assert jobs[1]["status"] == "submitted"
+    await server.send("execution_success", {"prompt_id": submitted["job_id"]})
+
+
+async def test_dispatcher_submits_fifo_one_at_a_time_and_stays_active(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    write_workflow(tmp_path)
+    server = FakePromptServer()
+    client = await aiohttp_client(
+        create_app(tmp_path, server, successful_validator)
+    )
+    first = await enqueue_example(client, "first")
+    second = await enqueue_example(client, "second")
+
+    response = await client.post(WORKFLOW_QUEUE_RUN_PATH)
+    assert await response.json() == {"dispatcher_status": "running"}
+    await wait_until(lambda: len(server.prompt_queue.items) == 1)
+    assert server.prompt_queue.items[0][1] == first["job_id"]
+
+    await server.send("execution_success", {"prompt_id": first["job_id"]})
+    await wait_until(lambda: len(server.prompt_queue.items) == 2)
+    assert server.prompt_queue.items[1][1] == second["job_id"]
+    await server.send("execution_success", {"prompt_id": second["job_id"]})
+    await wait_until(
+        lambda: server._simple_api_event_broker.states[second["job_id"]].status
+        == "succeeded"
+    )
+
+    third = await enqueue_example(client, "third")
+    await wait_until(lambda: len(server.prompt_queue.items) == 3)
+    assert server.prompt_queue.items[2][1] == third["job_id"]
+
+    listing = await client.get(WORKFLOW_QUEUE_PATH)
+    payload = await listing.json()
+    assert payload["dispatcher_status"] == "running"
+    assert [job["status"] for job in payload["jobs"]] == [
+        "submitted",
+        "submitted",
+        "submitted",
+    ]
+    await server.send("execution_success", {"prompt_id": third["job_id"]})
+
+
+@pytest.mark.parametrize(
+    "terminal_event", ["execution_error", "execution_interrupted"]
+)
+async def test_dispatcher_continues_after_terminal_failure(
+    aiohttp_client, tmp_path: Path, terminal_event: str
+) -> None:
+    write_workflow(tmp_path)
+    server = FakePromptServer()
+    client = await aiohttp_client(
+        create_app(tmp_path, server, successful_validator)
+    )
+    first = await enqueue_example(client, "first")
+    second = await enqueue_example(client, "second")
+    await client.post(WORKFLOW_QUEUE_RUN_PATH)
+    await wait_until(lambda: len(server.prompt_queue.items) == 1)
+
+    await server.send(terminal_event, {"prompt_id": first["job_id"]})
+
+    await wait_until(lambda: len(server.prompt_queue.items) == 2)
+    assert server.prompt_queue.items[1][1] == second["job_id"]
+    await server.send("execution_success", {"prompt_id": second["job_id"]})
+
+
+async def test_dispatcher_continues_when_native_pending_job_is_removed(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    write_workflow(tmp_path)
+    server = FakePromptServer()
+    client = await aiohttp_client(
+        create_app(tmp_path, server, successful_validator)
+    )
+    first = await enqueue_example(client, "first")
+    second = await enqueue_example(client, "second")
+    await client.post(WORKFLOW_QUEUE_RUN_PATH)
+    await wait_until(lambda: len(server.prompt_queue.items) == 1)
+
+    server.prompt_queue.items.pop()
+    await server.send("status", {})
+
+    await wait_until(lambda: len(server.prompt_queue.items) == 1)
+    assert server.prompt_queue.items[0][1] == second["job_id"]
+    assert (
+        server._simple_api_event_broker.states[first["job_id"]].status
+        == "canceled"
+    )
+    await server.send("execution_success", {"prompt_id": second["job_id"]})
+
+
+async def test_dispatcher_pause_and_resume_do_not_interrupt_submitted_job(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    write_workflow(tmp_path)
+    server = FakePromptServer()
+    client = await aiohttp_client(
+        create_app(tmp_path, server, successful_validator)
+    )
+    first = await enqueue_example(client, "first")
+    second = await enqueue_example(client, "second")
+    await client.post(WORKFLOW_QUEUE_RUN_PATH)
+    await wait_until(lambda: len(server.prompt_queue.items) == 1)
+
+    response = await client.post(WORKFLOW_QUEUE_PAUSE_PATH)
+    assert await response.json() == {"dispatcher_status": "paused"}
+    await server.send("execution_success", {"prompt_id": first["job_id"]})
+    await asyncio.sleep(0.02)
+    assert len(server.prompt_queue.items) == 1
+
+    response = await client.post(WORKFLOW_QUEUE_RESUME_PATH)
+    assert await response.json() == {"dispatcher_status": "running"}
+    await wait_until(lambda: len(server.prompt_queue.items) == 2)
+    assert server.prompt_queue.items[1][1] == second["job_id"]
+    await server.send("execution_success", {"prompt_id": second["job_id"]})
+
+
+async def test_delete_only_removes_locally_queued_workflows(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    write_workflow(tmp_path)
+    server = FakePromptServer()
+    client = await aiohttp_client(
+        create_app(tmp_path, server, successful_validator)
+    )
+    first = await enqueue_example(client, "first")
+    second = await enqueue_example(client, "second")
+
+    response = await client.delete(
+        WORKFLOW_QUEUE_JOB_PATH.format(job_id=first["job_id"])
+    )
+    assert response.status == 204
+    listing = await client.get(WORKFLOW_QUEUE_PATH)
+    assert (await listing.json())["jobs"][0]["queue_position"] == 1
+
+    events = await client.get(first["urls"]["events"])
+    assert await read_sse_record(events) == (
+        "status",
+        {
+            "prompt_id": first["job_id"],
+            "status": "canceled",
+            "queue_position": None,
+        },
+    )
+    assert await events.content.read() == b""
+
+    missing = await client.delete(
+        WORKFLOW_QUEUE_JOB_PATH.format(job_id="unknown")
+    )
+    assert missing.status == 404
+
+    await client.post(WORKFLOW_QUEUE_RUN_PATH)
+    await wait_until(lambda: len(server.prompt_queue.items) == 1)
+    conflict = await client.delete(
+        WORKFLOW_QUEUE_JOB_PATH.format(job_id=second["job_id"])
+    )
+    assert conflict.status == 409
+    assert await conflict.json() == {"error": "Workflow is no longer removable"}
+    await server.send("execution_success", {"prompt_id": second["job_id"]})
+
+
+async def test_delete_queue_clears_all_records_and_stops_dispatcher(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    write_workflow(tmp_path)
+    server = FakePromptServer()
+
+    async def validator(prompt_id, prompt, partial_execution_targets):
+        if prompt["1"]["inputs"]["value"] == "invalid":
+            return False, {"type": "invalid_prompt"}, [], {}
+        return True, None, ["2"], {}
+
+    client = await aiohttp_client(create_app(tmp_path, server, validator))
+    await enqueue_example(client, "invalid")
+    submitted = await enqueue_example(client, "submitted")
+    pending = await enqueue_example(client, "pending")
+    await client.post(WORKFLOW_QUEUE_RUN_PATH)
+    await wait_until(lambda: len(server.prompt_queue.items) == 1)
+
+    response = await client.delete(WORKFLOW_QUEUE_PATH)
+
+    assert response.status == 204
+    assert len(server.prompt_queue.items) == 1
+    assert server.prompt_queue.items[0][1] == submitted["job_id"]
+    listing = await client.get(WORKFLOW_QUEUE_PATH)
+    assert await listing.json() == {
+        "dispatcher_status": "stopped",
+        "jobs": [],
+    }
+
+    events = await client.get(pending["urls"]["events"])
+    assert await read_sse_record(events) == (
+        "status",
+        {
+            "prompt_id": pending["job_id"],
+            "status": "canceled",
+            "queue_position": None,
+        },
+    )
+    assert await events.content.read() == b""
+
+    repeated = await client.delete(WORKFLOW_QUEUE_PATH)
+    assert repeated.status == 204
+    await server.send("execution_success", {"prompt_id": submitted["job_id"]})
+
+
+async def test_delete_queue_prevents_submission_after_validation_started(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    write_workflow(tmp_path)
+    server = FakePromptServer()
+    validation_started = asyncio.Event()
+    release_validation = asyncio.Event()
+
+    async def validator(prompt_id, prompt, partial_execution_targets):
+        validation_started.set()
+        await release_validation.wait()
+        return True, None, ["2"], {}
+
+    client = await aiohttp_client(create_app(tmp_path, server, validator))
+    pending = await enqueue_example(client)
+    await client.post(WORKFLOW_QUEUE_RUN_PATH)
+    await asyncio.wait_for(validation_started.wait(), timeout=1)
+
+    response = await client.delete(WORKFLOW_QUEUE_PATH)
+    release_validation.set()
+    await asyncio.sleep(0.02)
+
+    assert response.status == 204
+    assert server.prompt_queue.items == []
+    assert (
+        server._simple_api_event_broker.states[pending["job_id"]].status
+        == "canceled"
+    )
+
+
+async def test_dispatcher_retains_failure_and_continues(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    write_workflow(tmp_path)
+    server = FakePromptServer()
+    original_put = server.prompt_queue.put
+    attempts = 0
+
+    def fail_once(item):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("private submission failure")
+        original_put(item)
+
+    server.prompt_queue.put = fail_once
+    client = await aiohttp_client(
+        create_app(tmp_path, server, successful_validator)
+    )
+    first = await enqueue_example(client, "first")
+    second = await enqueue_example(client, "second")
+
+    await client.post(WORKFLOW_QUEUE_RUN_PATH)
+    await wait_until(lambda: len(server.prompt_queue.items) == 1)
+    assert server.prompt_queue.items[0][1] == second["job_id"]
+
+    listing = await client.get(WORKFLOW_QUEUE_PATH)
+    jobs = (await listing.json())["jobs"]
+    assert jobs[0]["job_id"] == first["job_id"]
+    assert jobs[0]["status"] == "failed"
+    assert jobs[0]["error"] == "Failed to submit workflow"
+    assert jobs[1]["status"] == "submitted"
+    await server.send("execution_success", {"prompt_id": second["job_id"]})
 
 
 async def test_optional_parameter_is_listed_and_removed_when_omitted(
@@ -456,7 +881,7 @@ async def test_optional_parameters_resolve_random_and_default_values(
 
     assert response.status == 200
     queued_prompt = server.prompt_queue.items[0][2]
-    assert generated_bits == [64]
+    assert generated_bits == [63]
     assert queued_prompt["1"]["inputs"]["value"] == 123456789
     assert queued_prompt["2"]["inputs"]["value"] == "cinematic"
     assert "3" not in queued_prompt
@@ -562,6 +987,283 @@ async def test_run_rejects_malformed_json(aiohttp_client, tmp_path: Path) -> Non
     assert await response.json() == {"error": "Invalid JSON request"}
 
 
+async def test_run_resolves_multiple_attached_text_files(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    write_workflow(tmp_path)
+    server = FakePromptServer()
+    client = await aiohttp_client(
+        create_app(tmp_path, server, successful_validator)
+    )
+    form = workflow_form(
+        {
+            "workflow": "example",
+            "parameters": {
+                "Prompt": {"$text_file": "prompt.MD"},
+                "FilePath": {"$text_file": "path.txt"},
+            },
+        },
+        ("prompt.MD", "A long prompt\nwith two lines".encode()),
+        ("path.txt", b"outputs/result"),
+    )
+
+    response = await client.post(WORKFLOW_RUN_PATH, data=form)
+
+    assert response.status == 200
+    queued_prompt = server.prompt_queue.items[0][2]
+    assert queued_prompt["1"]["inputs"]["value"] == "A long prompt\nwith two lines"
+    assert queued_prompt["2"]["inputs"]["value"] == "outputs/result"
+
+
+async def test_queue_keeps_resolved_attachment_after_request(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    write_workflow(tmp_path)
+    server = FakePromptServer()
+    client = await aiohttp_client(
+        create_app(tmp_path, server, successful_validator)
+    )
+    form = workflow_form(
+        {
+            "workflow": "example",
+            "parameters": {
+                "Prompt": {"$text_file": "prompt.txt"},
+                "FilePath": "output",
+            },
+        },
+        ("prompt.txt", b"queued attachment contents"),
+    )
+
+    response = await client.post(WORKFLOW_QUEUE_PATH, data=form)
+    await client.post(WORKFLOW_QUEUE_RUN_PATH)
+    await wait_until(lambda: len(server.prompt_queue.items) == 1)
+
+    assert response.status == 201
+    assert (
+        server.prompt_queue.items[0][2]["1"]["inputs"]["value"]
+        == "queued attachment contents"
+    )
+
+
+async def test_json_filename_string_remains_literal(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    write_workflow(tmp_path)
+    server = FakePromptServer()
+    client = await aiohttp_client(
+        create_app(tmp_path, server, successful_validator)
+    )
+
+    response = await client.post(
+        WORKFLOW_RUN_PATH,
+        json={
+            "workflow": "example",
+            "parameters": {"Prompt": "prompt.md", "FilePath": "output"},
+        },
+    )
+
+    assert response.status == 200
+    assert server.prompt_queue.items[0][2]["1"]["inputs"]["value"] == "prompt.md"
+
+
+async def test_nested_text_file_marker_remains_unchanged(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    write_workflow(tmp_path)
+    server = FakePromptServer()
+    client = await aiohttp_client(
+        create_app(tmp_path, server, successful_validator)
+    )
+    value = {"nested": {"$text_file": "prompt.md"}}
+
+    response = await client.post(
+        WORKFLOW_RUN_PATH,
+        json={
+            "workflow": "example",
+            "parameters": {"Prompt": value, "FilePath": "output"},
+        },
+    )
+
+    assert response.status == 200
+    assert server.prompt_queue.items[0][2]["1"]["inputs"]["value"] == value
+
+
+async def test_run_rejects_malformed_multipart_request(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    client = await aiohttp_client(create_app(tmp_path))
+
+    response = await client.post(
+        WORKFLOW_RUN_PATH,
+        data=b"not multipart",
+        headers={"Content-Type": "multipart/form-data"},
+    )
+
+    assert response.status == 400
+    assert await response.json() == {"error": "Invalid multipart request"}
+
+
+async def test_run_rejects_invalid_multipart_request_json(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    client = await aiohttp_client(create_app(tmp_path))
+    form = FormData()
+    form.add_field("request", "not json", content_type="application/json")
+    form.add_field("file", b"prompt", filename="prompt.txt")
+
+    response = await client.post(WORKFLOW_RUN_PATH, data=form)
+
+    assert response.status == 400
+    assert await response.json() == {"error": "Invalid JSON request"}
+
+
+async def test_run_requires_multipart_request_field(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    client = await aiohttp_client(create_app(tmp_path))
+    form = FormData()
+    form.add_field("file", b"prompt", filename="prompt.txt")
+
+    response = await client.post(WORKFLOW_RUN_PATH, data=form)
+
+    assert response.status == 400
+    assert await response.json() == {
+        "error": "Multipart request field 'request' is required"
+    }
+
+
+async def test_run_rejects_repeated_multipart_request_field(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    client = await aiohttp_client(create_app(tmp_path))
+    form = FormData()
+    form.add_field("request", "{}", content_type="application/json")
+    form.add_field("request", "{}", content_type="application/json")
+    form.add_field("file", b"prompt", filename="prompt.txt")
+
+    response = await client.post(WORKFLOW_RUN_PATH, data=form)
+
+    assert response.status == 400
+    assert await response.json() == {
+        "error": "Multipart request field 'request' must not be repeated"
+    }
+
+
+async def test_run_requires_multipart_file_field(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    client = await aiohttp_client(create_app(tmp_path))
+    form = FormData()
+    form.add_field("request", "{}", content_type="application/json")
+
+    response = await client.post(WORKFLOW_RUN_PATH, data=form)
+
+    assert response.status == 400
+    assert await response.json() == {
+        "error": "Multipart file field 'file' is required"
+    }
+
+
+@pytest.mark.parametrize(
+    ("filename", "contents", "expected_error"),
+    [
+        ("prompt.json", b"text", "Unsupported attached text file: prompt.json"),
+        (
+            "prompt.txt",
+            b"\xff",
+            "Attached text file is not valid UTF-8: prompt.txt",
+        ),
+    ],
+)
+async def test_run_rejects_invalid_text_attachment(
+    aiohttp_client,
+    tmp_path: Path,
+    filename: str,
+    contents: bytes,
+    expected_error: str,
+) -> None:
+    client = await aiohttp_client(create_app(tmp_path))
+    form = workflow_form({}, (filename, contents))
+
+    response = await client.post(WORKFLOW_RUN_PATH, data=form)
+
+    assert response.status == 400
+    assert await response.json() == {"error": expected_error}
+
+
+async def test_run_rejects_duplicate_attached_text_filename(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    client = await aiohttp_client(create_app(tmp_path))
+    form = workflow_form({}, ("prompt.md", b"first"), ("prompt.md", b"second"))
+
+    response = await client.post(WORKFLOW_RUN_PATH, data=form)
+
+    assert response.status == 400
+    assert await response.json() == {
+        "error": "Duplicate attached text filename: prompt.md"
+    }
+
+
+async def test_run_rejects_missing_attached_text_reference(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    write_workflow(tmp_path)
+    client = await aiohttp_client(create_app(tmp_path))
+    form = workflow_form(
+        {
+            "workflow": "example",
+            "parameters": {
+                "Prompt": {"$text_file": "missing.md"},
+                "FilePath": "output",
+            },
+        },
+        ("other.md", b"other"),
+    )
+
+    response = await client.post(WORKFLOW_RUN_PATH, data=form)
+
+    assert response.status == 400
+    assert await response.json() == {
+        "error": "Attached text file not found: missing.md"
+    }
+
+
+async def test_run_rejects_invalid_attached_text_reference(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    write_workflow(tmp_path)
+    client = await aiohttp_client(create_app(tmp_path))
+    form = workflow_form(
+        {
+            "workflow": "example",
+            "parameters": {
+                "Prompt": {"$text_file": 3},
+                "FilePath": "output",
+            },
+        },
+        ("prompt.md", b"prompt"),
+    )
+
+    response = await client.post(WORKFLOW_RUN_PATH, data=form)
+
+    assert response.status == 400
+    assert await response.json() == {
+        "error": "Text file reference must contain a filename"
+    }
+
+
+async def test_run_honors_size_limit_for_multipart_request(
+    aiohttp_client, tmp_path: Path
+) -> None:
+    client = await aiohttp_client(create_app(tmp_path, client_max_size=5))
+    form = workflow_form({}, ("prompt.txt", b"123456"))
+
+    response = await client.post(WORKFLOW_RUN_PATH, data=form)
+
+    assert response.status == 413
+
+
 async def test_run_rejects_unknown_workflow(aiohttp_client, tmp_path: Path) -> None:
     write_workflow(tmp_path)
     client = await aiohttp_client(create_app(tmp_path))
@@ -622,6 +1324,8 @@ async def test_run_preserves_comfyui_validation_failure(
         "node_errors": {"1": {"errors": []}},
     }
     assert server.prompt_queue.items == []
+    queue_response = await client.get(WORKFLOW_QUEUE_PATH)
+    assert (await queue_response.json())["jobs"] == []
 
 
 async def test_run_applies_prompt_hook_queue_options(

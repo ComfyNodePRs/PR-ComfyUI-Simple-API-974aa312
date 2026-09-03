@@ -1,20 +1,4 @@
 {
-  "29": {
-    "inputs": {
-      "filename_prefix": [
-        "85",
-        0
-      ],
-      "images": [
-        "55",
-        0
-      ]
-    },
-    "class_type": "SaveImage",
-    "_meta": {
-      "title": "Save Image"
-    }
-  },
   "49": {
     "inputs": {
       "aspect_ratio": "9:16 (Portrait Widescreen)",
@@ -29,7 +13,7 @@
   "52": {
     "inputs": {
       "text": [
-        "84",
+        "85",
         0
       ],
       "clip": [
@@ -62,7 +46,7 @@
   "54": {
     "inputs": {
       "seed": [
-        "86",
+        "87",
         0
       ],
       "steps": 8,
@@ -181,6 +165,22 @@
   },
   "84": {
     "inputs": {
+      "filename": [
+        "86",
+        0
+      ],
+      "images": [
+        "55",
+        0
+      ]
+    },
+    "class_type": "SaveImageExact",
+    "_meta": {
+      "title": "Save Image (Exact Filename)"
+    }
+  },
+  "85": {
+    "inputs": {
       "value": ""
     },
     "class_type": "PrimitiveStringMultiline",
@@ -188,18 +188,18 @@
       "title": "[API]Prompt"
     }
   },
-  "85": {
+  "86": {
     "inputs": {
       "value": ""
     },
     "class_type": "PrimitiveString",
     "_meta": {
-      "title": "[API]FilePath"
+      "title": "[API]OutputPath"
     }
   },
-  "86": {
+  "87": {
     "inputs": {
-      "value": 615489036950851
+      "value": 0
     },
     "class_type": "PrimitiveInt",
     "_meta": {

@@ -7,7 +7,7 @@
       "optional": true
     },
     "LowDef": "Whether to generate at the lower-resolution setting.",
-    "Output/Path": "Output filename prefix/path relative to ComfyUI's output directory.",
+    "OutputPath": "Exact output path relative to ComfyUI's output directory, including a supported video extension.",
     "ImageRef2": {
       "description": "Optional second reference image filename from ComfyUI's input directory.",
       "optional": true

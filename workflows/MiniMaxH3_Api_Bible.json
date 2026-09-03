@@ -47,28 +47,9 @@
       "title": "[API]Duration"
     }
   },
-  "223": {
-    "inputs": {
-      "filename_prefix": [
-        "370",
-        0
-      ],
-      "format": "mp4",
-      "codec": "h264",
-      "codec.encoding": "auto",
-      "video": [
-        "396",
-        0
-      ]
-    },
-    "class_type": "SaveVideo",
-    "_meta": {
-      "title": "Save Video"
-    }
-  },
   "227": {
     "inputs": {
-      "image": "0001_bis.png"
+      "image": "baptism-of-jesus-image-01-jesus-character-reference_00004_.png [output]"
     },
     "class_type": "LoadImage",
     "_meta": {
@@ -137,19 +118,19 @@
         0
       ],
       "ref_images.ref_image_4": [
-        "405",
+        "409",
         0
       ],
       "ref_images.ref_image_5": [
-        "406",
-        0
-      ],
-      "ref_images.ref_image_6": [
         "407",
         0
       ],
-      "ref_images.ref_image_7": [
+      "ref_images.ref_image_6": [
         "408",
+        0
+      ],
+      "ref_images.ref_image_7": [
+        "406",
         0
       ]
     },
@@ -213,68 +194,13 @@
       "title": "If/Else Switch"
     }
   },
-  "363": {
-    "inputs": {
-      "switch": [
-        "361",
-        0
-      ],
-      "on_false": [
-        "367",
-        0
-      ],
-      "on_true": [
-        "366",
-        0
-      ]
-    },
-    "class_type": "ComfySwitchNode",
-    "_meta": {
-      "title": "If/Else Switch"
-    }
-  },
-  "366": {
-    "inputs": {
-      "value": "Low"
-    },
-    "class_type": "PrimitiveString",
-    "_meta": {
-      "title": "Text"
-    }
-  },
-  "367": {
-    "inputs": {
-      "value": "High"
-    },
-    "class_type": "PrimitiveString",
-    "_meta": {
-      "title": "Text"
-    }
-  },
   "368": {
     "inputs": {
       "value": "Path"
     },
     "class_type": "PrimitiveString",
     "_meta": {
-      "title": "[API]Output/Path"
-    }
-  },
-  "370": {
-    "inputs": {
-      "string_a": [
-        "368",
-        0
-      ],
-      "string_b": [
-        "363",
-        0
-      ],
-      "delimiter": "/"
-    },
-    "class_type": "StringConcatenate",
-    "_meta": {
-      "title": "Concatenate Text"
+      "title": "[API]OutputPath"
     }
   },
   "382": {
@@ -412,7 +338,7 @@
   "400": {
     "inputs": {
       "noise_seed": [
-        "404",
+        "410",
         0
       ]
     },
@@ -461,6 +387,68 @@
       "title": "BasicScheduler"
     }
   },
+  "405": {
+    "inputs": {
+      "filename": [
+        "368",
+        0
+      ],
+      "codec": "auto",
+      "video": [
+        "396",
+        0
+      ]
+    },
+    "class_type": "SaveVideoExact",
+    "_meta": {
+      "title": "Save Video (Exact Filename)"
+    }
+  },
+  "406": {
+    "inputs": {
+      "image": "0002_bis_realisticphoto_00001_.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "[API]ImageRef8"
+    }
+  },
+  "407": {
+    "inputs": {
+      "image": "0001_bis_realisticphoto_00001_.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "[API]ImageRef6"
+    }
+  },
+  "408": {
+    "inputs": {
+      "image": "0002_JesusWalkingCountry_realisticphoto_00001_.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "[API]ImageRef7"
+    }
+  },
+  "409": {
+    "inputs": {
+      "image": "baptism-of-jesus-image-01-jesus-character-reference_00004_.png [output]"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "[API]ImageRef5"
+    }
+  },
+  "410": {
+    "inputs": {
+      "value": 0
+    },
+    "class_type": "PrimitiveInt",
+    "_meta": {
+      "title": "[API]Seed"
+    }
+  },
   "218:198": {
     "inputs": {
       "unet_name": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
@@ -498,51 +486,6 @@
     "class_type": "VAELoader",
     "_meta": {
       "title": "Load VAE"
-    }
-  },
-  "404": {
-    "inputs": {
-      "value": 970911147652275
-    },
-    "class_type": "PrimitiveInt",
-    "_meta": {
-      "title": "[API]Seed"
-    }
-  },
-  "405": {
-    "inputs": {
-      "image": "0001_bis.png"
-    },
-    "class_type": "LoadImage",
-    "_meta": {
-      "title": "[API]ImageRef5"
-    }
-  },
-  "406": {
-    "inputs": {
-      "image": "0001_bis.png"
-    },
-    "class_type": "LoadImage",
-    "_meta": {
-      "title": "[API]ImageRef6"
-    }
-  },
-  "407": {
-    "inputs": {
-      "image": "0001_bis.png"
-    },
-    "class_type": "LoadImage",
-    "_meta": {
-      "title": "[API]ImageRef7"
-    }
-  },
-  "408": {
-    "inputs": {
-      "image": "0001_bis.png"
-    },
-    "class_type": "LoadImage",
-    "_meta": {
-      "title": "[API]ImageRef8"
     }
   }
 }

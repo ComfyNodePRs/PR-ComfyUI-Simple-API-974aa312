@@ -150,7 +150,7 @@ GET /simple-api/workflow/list
       "description": "Generates images with Krea 2 Turbo from a text prompt.",
       "parameters": [
         {"name": "Prompt", "description": "Text prompt used to generate the image.", "required": true},
-        {"name": "FilePath", "description": "Output filename prefix/path relative to ComfyUI's output directory.", "required": true},
+        {"name": "OutputPath", "description": "Exact output path relative to ComfyUI's output directory, including a .png or .jpg extension.", "required": true},
         {"name": "Seed", "description": "Optional seed; a random seed is generated when omitted.", "required": false, "random": true}
       ]
     }
@@ -172,12 +172,35 @@ curl -X POST http://192.168.1.50:8188/simple-api/workflow/run \
     "workflow": "Krea2_Api_Bible",
     "parameters": {
       "Prompt": "A cinematic mountain landscape",
-      "FilePath": "landscapes/mountain"
+      "OutputPath": "landscapes/mountain.png"
     }
   }'
 ```
 
-Omitting `Seed` generates a new unsigned 64-bit seed for the run. To reproduce
+For a long prompt, both the run endpoint and the Simple API queue endpoint can
+accept a transient `.txt` or `.md` attachment instead:
+
+```bash
+curl -X POST http://192.168.1.50:8188/simple-api/workflow/run \
+  -F 'request={
+    "workflow":"Krea2_Api_Bible",
+    "parameters":{
+      "Prompt":{"$text_file":"long-prompt.md"},
+      "OutputPath":"landscapes/mountain.png"
+    }
+  };type=application/json' \
+  -F 'file=@long-prompt.md'
+```
+
+The multipart body uses one JSON field named `request` and one or more file
+fields named `file`. Files must have unique basenames, use a `.txt` or `.md`
+extension, and contain UTF-8 text. A direct parameter value matching
+`{"$text_file":"filename.md"}` is replaced with that attachment's content.
+A plain string such as `"long-prompt.md"` remains literal text. Attachments are
+not stored in ComfyUI's input directory; queued workflows retain the resolved
+text in memory.
+
+Omitting `Seed` generates a new non-negative 63-bit seed for the run. To reproduce
 a result, include a specific seed in `parameters`, for example `"Seed": 42`.
 
 ### Image paths: input and output
@@ -223,7 +246,7 @@ curl -X POST http://192.168.1.50:8188/simple-api/workflow/run \
       "Duration": 5,
       "ImageRef1": "550e8400-e29b-41d4-a716-446655440000.png",
       "LowDef": true,
-      "Output/Path": "videos/minimax-h3",
+      "OutputPath": "videos/minimax-h3.mp4",
       "Prompt": "A warrior walks through a storm as thunder rolls in the distance"
     }
   }'
@@ -247,6 +270,71 @@ The response is ComfyUI's queue receipt plus links for polling and live events:
 
 The request returns after queueing and does not wait for workflow completion.
 Missing required parameter names and unknown parameter names are rejected.
+
+### Prepare workflows in the Simple API queue
+
+To prepare a workflow without submitting it to ComfyUI yet, send the same
+request body to:
+
+```http
+POST /simple-api/workflow/queue
+Content-Type: application/json or multipart/form-data
+```
+
+A successful request returns `201 Created`. The `job_id` is also used as the
+ComfyUI `prompt_id` after submission:
+
+```json
+{
+  "job_id": "c51ea86d-89b6-4a68-bf1f-f752efbd4d16",
+  "workflow": "Krea2_Api_Bible",
+  "status": "queued",
+  "urls": {
+    "status": "/api/jobs/c51ea86d-89b6-4a68-bf1f-f752efbd4d16",
+    "events": "/simple-api/workflow/jobs/c51ea86d-89b6-4a68-bf1f-f752efbd4d16/events"
+  }
+}
+```
+
+The events URL works immediately. The native ComfyUI status URL becomes
+available after the workflow is submitted.
+
+The request and workflow parameters are checked when the job is added. Full
+ComfyUI prompt validation is deferred until the job reaches the front of the
+dispatcher, so files produced by earlier queued jobs can be used as inputs.
+
+List the queue and dispatcher state with `GET /simple-api/workflow/queue`.
+Start it with `POST /simple-api/workflow/queue/run`, pause it with
+`POST /simple-api/workflow/queue/pause`, and continue it with
+`POST /simple-api/workflow/queue/resume`. The dispatcher starts stopped. Once
+started, it remains active when the queue is empty and automatically handles
+new jobs. It submits one job at a time and waits for that job to finish in
+ComfyUI before submitting the next.
+
+Delete a workflow that has not been submitted with:
+
+```http
+DELETE /simple-api/workflow/queue/{job_id}
+```
+
+Delete all queue records and stop the dispatcher with:
+
+```http
+DELETE /simple-api/workflow/queue
+```
+
+This cancels locally queued jobs but does not interrupt work already submitted
+to ComfyUI. Submitted and failed records are removed from the queue listing.
+The command returns `204` even when the queue is already empty. Future jobs
+remain queued until the dispatcher is started again.
+
+Queue records use `queued`, `submitted`, and `failed`. A dispatch-time
+validation failure includes ComfyUI's `error` and `node_errors` in the queue
+record, and does not stop later jobs from running. `submitted` records stay in
+that state even after execution finishes; use their status or events URL for
+the authoritative ComfyUI outcome. Unless explicitly cleared, submitted and
+failed records remain listed until ComfyUI restarts. The entire Simple API
+queue is memory-only and is also cleared by a restart.
 
 ### Follow workflow progress
 
@@ -307,7 +395,7 @@ backward compatibility. Object entries accept `description` and an optional
 boolean `optional`, which defaults to `false`. An optional parameter can define
 a JSON `default` value that is injected when the parameter is omitted. An
 optional `PrimitiveInt` parameter can instead set `random` to `true` to receive
-a fresh unsigned 64-bit integer for each run. A submitted value always wins;
+a fresh integer from `0` through `9223372036854775807` for each run. A submitted value always wins;
 when both `random` and `default` are configured, `random` takes precedence.
 
 When an optional parameter without `default` or `random` is omitted from a run

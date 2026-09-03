@@ -23,6 +23,13 @@ ComfyUI.
 | `GET` | `/simple-api/output/download` | Download one output file |
 | `GET` | `/simple-api/workflow/list` | Discover the packaged workflows and their parameters |
 | `POST` | `/simple-api/workflow/run` | Validate and queue a packaged workflow |
+| `POST` | `/simple-api/workflow/queue` | Prepare a workflow in the Simple API queue |
+| `GET` | `/simple-api/workflow/queue` | List queue records and dispatcher state |
+| `DELETE` | `/simple-api/workflow/queue` | Delete all queue records and stop the dispatcher |
+| `DELETE` | `/simple-api/workflow/queue/{job_id}` | Remove an unsubmitted workflow |
+| `POST` | `/simple-api/workflow/queue/run` | Start the dispatcher |
+| `POST` | `/simple-api/workflow/queue/pause` | Pause new submissions |
+| `POST` | `/simple-api/workflow/queue/resume` | Resume new submissions |
 | `GET` | `/simple-api/workflow/jobs/{prompt_id}/events` | Stream workflow status and progress with SSE |
 
 Error responses produced directly by the plugin are JSON. The usual shape is:
@@ -176,8 +183,8 @@ curl "$BASE_URL/simple-api/workflow/list"
           "required": true
         },
         {
-          "name": "FilePath",
-          "description": "Output filename prefix/path relative to ComfyUI's output directory.",
+          "name": "OutputPath",
+          "description": "Exact output path relative to ComfyUI's output directory, including a .png or .jpg extension.",
           "required": true
         },
         {
@@ -227,6 +234,43 @@ Rules:
 - The optional request header `Comfy-Usage-Source` is forwarded to ComfyUI's
   queue metadata.
 
+### Attach prompt text
+
+Both `/simple-api/workflow/run` and `/simple-api/workflow/queue` also accept
+`multipart/form-data`. This lets a `.txt` or `.md` attachment provide a direct
+workflow parameter value without copying or escaping long text inside JSON.
+
+The multipart body must contain:
+
+- One text field named `request` containing the normal JSON request.
+- One or more file fields named `file`.
+- A direct parameter value of `{"$text_file":"filename.md"}` for each file to
+  substitute.
+
+```bash
+curl -X POST "$BASE_URL/simple-api/workflow/run" \
+  -F 'request={
+    "workflow":"Krea2_Api_Bible",
+    "parameters":{
+      "Prompt":{"$text_file":"long-prompt.md"},
+      "OutputPath":"landscapes/mountain.png"
+    }
+  };type=application/json' \
+  -F 'file=@long-prompt.md'
+```
+
+Files are matched by basename, decoded as UTF-8, and kept only for the duration
+of request preparation. They are not written to ComfyUI's input directory.
+Names must be unique and end in `.txt` or `.md` (case-insensitive). Every
+reference must match an attached filename. Only a direct parameter value with
+exactly the `$text_file` member is resolved; nested objects are left unchanged,
+and a plain string such as `"long-prompt.md"` remains literal text.
+
+The configured ComfyUI request-size limit applies to the complete multipart
+request. Invalid multipart data, request JSON, filenames, extensions, UTF-8,
+duplicates, or unresolved references return `400`; an oversized request
+returns `413`.
+
 A successful request returns `200 OK` after queueing, not after generation:
 
 ```json
@@ -245,6 +289,113 @@ Save `prompt_id` as the job identifier. Follow `urls.status` for the
 authoritative ComfyUI job record or `urls.events` for live status and progress.
 Once complete, use the output list and download routes above.
 
+## Prepare and dispatch workflows progressively
+
+`POST /simple-api/workflow/queue` accepts the same body and parameter rules as
+`/simple-api/workflow/run`, but holds the prepared workflow in memory instead
+of submitting it immediately:
+
+```bash
+curl -X POST "$BASE_URL/simple-api/workflow/queue" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "workflow": "Krea2_Api_Bible",
+    "parameters": {
+      "Prompt": "A cinematic mountain landscape",
+      "OutputPath": "landscapes/mountain.png"
+    }
+  }'
+```
+
+To enqueue text from a file, use the same multipart body shown above and change
+the endpoint to `/simple-api/workflow/queue`:
+
+```bash
+curl -X POST "$BASE_URL/simple-api/workflow/queue" \
+  -F 'request={"workflow":"Krea2_Api_Bible","parameters":{"Prompt":{"$text_file":"long-prompt.md"},"OutputPath":"landscapes/mountain.png"}};type=application/json' \
+  -F 'file=@long-prompt.md'
+```
+
+Success returns `201 Created`:
+
+```json
+{
+  "job_id": "c51ea86d-89b6-4a68-bf1f-f752efbd4d16",
+  "workflow": "Krea2_Api_Bible",
+  "status": "queued",
+  "urls": {
+    "status": "/api/jobs/c51ea86d-89b6-4a68-bf1f-f752efbd4d16",
+    "events": "/simple-api/workflow/jobs/c51ea86d-89b6-4a68-bf1f-f752efbd4d16/events"
+  }
+}
+```
+
+Defaults, random seeds, and prompt-hook output are fixed at enqueue time. Full
+ComfyUI prompt validation happens only when the job reaches the front of the
+dispatcher, allowing it to use assets produced by earlier queued jobs.
+`job_id` becomes the ComfyUI `prompt_id`. The events URL works immediately; the
+native status URL becomes available after submission.
+
+The dispatcher starts stopped. Start it, pause it, or resume it with:
+
+```bash
+curl -X POST "$BASE_URL/simple-api/workflow/queue/run"
+curl -X POST "$BASE_URL/simple-api/workflow/queue/pause"
+curl -X POST "$BASE_URL/simple-api/workflow/queue/resume"
+```
+
+These controls are idempotent. Once started, the dispatcher remains active
+when empty. It submits one job, waits for its ComfyUI execution to finish, and
+then submits the next. Pausing does not interrupt an already submitted job.
+
+`GET /simple-api/workflow/queue` returns the dispatcher state and records in
+enqueue order:
+
+```json
+{
+  "dispatcher_status": "running",
+  "jobs": [
+    {
+      "job_id": "c51ea86d-89b6-4a68-bf1f-f752efbd4d16",
+      "workflow": "Krea2_Api_Bible",
+      "status": "submitted",
+      "queue_position": null,
+      "urls": {
+        "status": "/api/jobs/c51ea86d-89b6-4a68-bf1f-f752efbd4d16",
+        "events": "/simple-api/workflow/jobs/c51ea86d-89b6-4a68-bf1f-f752efbd4d16/events"
+      }
+    }
+  ]
+}
+```
+
+Record statuses are `queued`, `submitted`, or `failed`. `submitted` describes
+the handoff only; use the status or events URL for the execution outcome. A
+dispatch-time validation failure includes ComfyUI's structured `error` and
+`node_errors`, then the dispatcher continues with the next job. A failed
+handoff includes `"error":"Failed to submit workflow"`.
+
+Delete a local `queued` record with
+`DELETE /simple-api/workflow/queue/{job_id}`. Success returns `204`; unknown IDs
+return `404`, and submitted or failed records return `409`. Deletion sends a
+terminal `canceled` SSE status.
+
+Delete every queue record and stop the dispatcher with:
+
+```bash
+curl -X DELETE "$BASE_URL/simple-api/workflow/queue"
+```
+
+Success returns `204`, including when the queue is already empty. Locally
+queued jobs receive a terminal `canceled` SSE status. Submitted and failed
+records disappear from the queue listing, but work already submitted to
+ComfyUI is not interrupted and remains available through its status and events
+URLs. Future jobs remain queued until the dispatcher is started again.
+
+The queue is process-local and unbounded. Unless explicitly cleared, submitted
+and failed records remain listed until ComfyUI restarts, when all records are
+cleared.
+
 ## Follow workflow progress
 
 ```http
@@ -252,9 +403,9 @@ GET /simple-api/workflow/jobs/{prompt_id}/events
 Accept: text/event-stream
 ```
 
-This endpoint is available only for jobs created by
-`POST /simple-api/workflow/run`. Unknown prompt IDs and jobs queued by another
-ComfyUI API return `404` before a stream is opened.
+This endpoint is available only for jobs created by the Simple API run or queue
+routes. Unknown prompt IDs and jobs queued by another ComfyUI API return `404`
+before a stream is opened.
 
 On connection, the server sends the current status snapshot and the latest
 progress snapshot when one exists. It then sends changed snapshots and closes
@@ -288,7 +439,8 @@ Run errors:
 
 | Status | Meaning |
 | --- | --- |
-| `400` | Invalid JSON/body shape, parameter mismatch, or ComfyUI prompt validation failure |
+| `400` | Invalid JSON/multipart data, text attachment, body shape, parameter mismatch, or ComfyUI prompt validation failure |
+| `413` | Request exceeds ComfyUI's configured size limit |
 | `404` | Workflow name is not in the current catalog |
 | `500` | Workflow catalog could not load or the prompt could not be queued |
 
@@ -297,7 +449,7 @@ A parameter mismatch has a machine-readable response:
 ```json
 {
   "error": "Workflow parameters do not match",
-  "missing_parameters": ["FilePath"],
+  "missing_parameters": ["OutputPath"],
   "unknown_parameters": ["Extra"]
 }
 ```
@@ -335,8 +487,8 @@ Generates images with Krea 2 Turbo from a text prompt.
 | Parameter | JSON type | Required | Description |
 | --- | --- | --- | --- |
 | `Prompt` | string | Yes | Text prompt used to generate the image |
-| `FilePath` | string | Yes | Output filename prefix/path relative to ComfyUI's output directory |
-| `Seed` | integer | No | Fixed seed; a random unsigned 64-bit seed is generated when omitted |
+| `OutputPath` | string | Yes | Exact output path relative to ComfyUI's output directory, including a `.png` or `.jpg` extension |
+| `Seed` | integer | No | Fixed seed; a random value from 0 through 9223372036854775807 is generated when omitted |
 
 Example:
 
@@ -347,7 +499,7 @@ curl -X POST "$BASE_URL/simple-api/workflow/run" \
     "workflow": "Krea2_Api_Bible",
     "parameters": {
       "Prompt": "A cinematic mountain landscape at sunrise",
-      "FilePath": "landscapes/mountain"
+      "OutputPath": "landscapes/mountain.png"
     }
   }'
 ```
@@ -360,14 +512,13 @@ specific value to reproduce a result:
   "workflow": "Krea2_Api_Bible",
   "parameters": {
     "Prompt": "A cinematic mountain landscape at sunrise",
-    "FilePath": "landscapes/mountain",
+    "OutputPath": "landscapes/mountain.png",
     "Seed": 42
   }
 }
 ```
 
-The workflow saves generated images using `FilePath` as the ComfyUI
-`SaveImage` filename prefix.
+The workflow saves generated images to `OutputPath` using an exact filename.
 
 ### `MiniMaxH3_Api_Bible`
 
@@ -378,7 +529,7 @@ Generates a MiniMax Hailuo 3 reference-to-video clip with synchronized audio.
 | `Duration` | number | Yes | Video duration in seconds |
 | `ImageRef1` | string | No | First reference image filename from ComfyUI's input directory |
 | `LowDef` | boolean | Yes | Whether to use the lower-resolution setting |
-| `Output/Path` | string | Yes | Output filename prefix/path relative to ComfyUI's output directory |
+| `OutputPath` | string | Yes | Exact output path relative to ComfyUI's output directory, including a supported video extension |
 | `ImageRef2` | string | No | Second reference image filename from ComfyUI's input directory |
 | `ImageRef3` | string | No | Third reference image filename from ComfyUI's input directory |
 | `ImageRef4` | string | No | Fourth reference image filename from ComfyUI's input directory |
@@ -387,7 +538,7 @@ Generates a MiniMax Hailuo 3 reference-to-video clip with synchronized audio.
 | `ImageRef7` | string | No | Seventh reference image filename from ComfyUI's input directory |
 | `ImageRef8` | string | No | Eighth reference image filename from ComfyUI's input directory |
 | `Prompt` | string | Yes | Text prompt describing the video and audio to generate |
-| `Seed` | integer | No | Fixed seed; a random unsigned 64-bit seed is generated when omitted |
+| `Seed` | integer | No | Fixed seed; a random value from 0 through 9223372036854775807 is generated when omitted |
 
 Upload any input reference images first, then pass the returned filenames. To
 reuse an image already in the output directory, pass its output-relative path
@@ -406,7 +557,7 @@ curl -X POST "$BASE_URL/simple-api/workflow/run" \
       "Duration": 5,
       "ImageRef1": "550e8400-e29b-41d4-a716-446655440000.png",
       "LowDef": true,
-      "Output/Path": "videos/minimax-h3",
+      "OutputPath": "videos/minimax-h3.mp4",
       "Prompt": "A warrior walks through a storm as thunder rolls in the distance"
     }
   }'
@@ -420,13 +571,13 @@ To generate without reference images, omit `ImageRef1` through `ImageRef8`:
   "parameters": {
     "Duration": 5,
     "LowDef": true,
-    "Output/Path": "videos/minimax-h3",
+    "OutputPath": "videos/minimax-h3.mp4",
     "Prompt": "Ocean waves at night with distant thunder"
   }
 }
 ```
 
-The workflow saves an H.264 MP4 using `Output/Path` as its output prefix.
+The workflow saves the generated video to the exact filename in `OutputPath`.
 
 ## Recommended app flow
 
